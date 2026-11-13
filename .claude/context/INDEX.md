@@ -8,6 +8,7 @@
 |---|---|
 | Chat Completion 预设、提示词管理器、采样参数、模型连接 | [`presets/README.md`](presets/README.md) |
 | 世界书、Lorebook、关键词触发、注入位置及绑定关系 | [`worldbooks/README.md`](worldbooks/README.md) |
+| 酒馆助手脚本、导入包装、按钮与请求拦截 | [`scripts/README.md`](scripts/README.md) |
 
 ## 使用流程
 
