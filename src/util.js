@@ -508,6 +508,7 @@ export function deepMerge(target, source) {
     return output;
 }
 
+chalk.level = Math.max(chalk.level || 0, 1);
 export const color = chalk;
 
 /**
