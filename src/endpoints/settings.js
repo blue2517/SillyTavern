@@ -10,14 +10,17 @@ import { SETTINGS_FILE } from '../constants.js';
 import { getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
 import { getAllUserHandles, getUserDirectories } from '../users.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
+import { FileStateCache, presetStateCache } from '../cloud-delta.js';
+
+const settingsCache = new FileStateCache();
 
 const ENABLE_EXTENSIONS = !!getConfigValue('extensions.enabled', true, 'boolean');
 const ENABLE_EXTENSIONS_AUTO_UPDATE = !!getConfigValue('extensions.autoUpdate', true, 'boolean');
 const ENABLE_ACCOUNTS = !!getConfigValue('enableUserAccounts', false, 'boolean');
-const ENABLE_REQUEST_COMPRESSION = !!getConfigValue('performance.requestCompression.enabled', false, 'boolean');
-const REQUEST_COMPRESSION_MIN = bytes.parse(getConfigValue('performance.requestCompression.minPayloadSize', '256kb'));
-const REQUEST_COMPRESSION_MAX = bytes.parse(getConfigValue('performance.requestCompression.maxPayloadSize', '8mb'));
-const REQUEST_COMPRESSION_TIMEOUT = Number(getConfigValue('performance.requestCompression.timeout', 3000, 'number'));
+const ENABLE_REQUEST_COMPRESSION = !!getConfigValue('performance.requestCompression.enabled', true, 'boolean');
+const REQUEST_COMPRESSION_MIN = bytes.parse(getConfigValue('performance.requestCompression.minPayloadSize', '16kb'));
+const REQUEST_COMPRESSION_MAX = bytes.parse(getConfigValue('performance.requestCompression.maxPayloadSize', '100mb'));
+const REQUEST_COMPRESSION_TIMEOUT = Number(getConfigValue('performance.requestCompression.timeout', 10000, 'number'));
 
 // 10 minutes
 const AUTOSAVE_INTERVAL = 10 * 60 * 1000;
@@ -99,20 +102,26 @@ function readPresetsFromDirectory(directoryPath, options = {}) {
     const files = fs.readdirSync(directoryPath).sort(sortFunction).filter(x => path.parse(x).ext == fileExtension);
     const fileContents = [];
     const fileNames = [];
+    const revisions = {};
 
     files.forEach(item => {
         try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf8');
-            JSON.parse(file);
-            fileContents.push(file);
-            fileNames.push(removeFileExtension ? item.replace(/\.[^/.]+$/, '') : item);
+            const fullPath = path.join(directoryPath, item);
+            const entry = presetStateCache.getOrLoadJson(fullPath);
+            if (!entry) {
+                return;
+            }
+            const name = removeFileExtension ? item.replace(/\.[^/.]+$/, '') : item;
+            fileContents.push(entry.rawText);
+            fileNames.push(name);
+            revisions[name] = entry.revision;
         } catch {
             // skip
             console.warn(`${item} is not a valid JSON`);
         }
     });
 
-    return { fileContents, fileNames };
+    return { fileContents, fileNames, revisions };
 }
 
 async function backupSettings() {
@@ -206,9 +215,21 @@ export const router = express.Router();
 router.post('/save', function (request, response) {
     try {
         const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
-        writeFileAtomicSync(pathToSettings, JSON.stringify(request.body, null, 4), 'utf8');
+        const writer = (p, txt) => writeFileAtomicSync(p, txt, 'utf8');
+
+        if (request.body && typeof request.body.__delta === 'object' && request.body.__delta !== null) {
+            const { baseRevision, ops } = request.body.__delta;
+            const res = settingsCache.applyDeltaAndSaveJson(pathToSettings, baseRevision, ops, writer);
+            if (!res.ok) {
+                return response.status(409).send({ result: 'resync_required' });
+            }
+            triggerAutoSave(request.user.profile.handle);
+            return response.send({ result: 'ok', revision: res.revision });
+        }
+
+        const res = settingsCache.saveFullJson(pathToSettings, request.body, writer);
         triggerAutoSave(request.user.profile.handle);
-        response.send({ result: 'ok' });
+        response.send({ result: 'ok', revision: res.revision });
     } catch (err) {
         console.error(err);
         response.send(err);
@@ -217,72 +238,10 @@ router.post('/save', function (request, response) {
 
 // Wintermute's code
 router.post('/get', (request, response) => {
-    let settings;
-    try {
-        const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
-        settings = fs.readFileSync(pathToSettings, 'utf8');
-    } catch (e) {
-        return response.sendStatus(500);
-    }
+    const requestedFields = Array.isArray(request.body?.fields) ? new Set(request.body.fields) : null;
+    const want = (field) => !requestedFields || requestedFields.has(field);
 
-    // NovelAI Settings
-    const { fileContents: novelai_settings, fileNames: novelai_setting_names }
-        = readPresetsFromDirectory(request.user.directories.novelAI_Settings, {
-            sortFunction: sortByName(request.user.directories.novelAI_Settings),
-            removeFileExtension: true,
-        });
-
-    // OpenAI Settings
-    const { fileContents: openai_settings, fileNames: openai_setting_names }
-        = readPresetsFromDirectory(request.user.directories.openAI_Settings, {
-            sortFunction: sortByName(request.user.directories.openAI_Settings), removeFileExtension: true,
-        });
-
-    // TextGenerationWebUI Settings
-    const { fileContents: textgenerationwebui_presets, fileNames: textgenerationwebui_preset_names }
-        = readPresetsFromDirectory(request.user.directories.textGen_Settings, {
-            sortFunction: sortByName(request.user.directories.textGen_Settings), removeFileExtension: true,
-        });
-
-    //Kobold
-    const { fileContents: koboldai_settings, fileNames: koboldai_setting_names }
-        = readPresetsFromDirectory(request.user.directories.koboldAI_Settings, {
-            sortFunction: sortByName(request.user.directories.koboldAI_Settings), removeFileExtension: true,
-        });
-
-    const worldFiles = fs
-        .readdirSync(request.user.directories.worlds)
-        .filter(file => path.extname(file).toLowerCase() === '.json')
-        .sort((a, b) => a.localeCompare(b));
-    const world_names = worldFiles.map(item => path.parse(item).name);
-
-    const themes = readAndParseFromDirectory(request.user.directories.themes);
-    const movingUIPresets = readAndParseFromDirectory(request.user.directories.movingUI);
-    const quickReplyPresets = readAndParseFromDirectory(request.user.directories.quickreplies);
-
-    const instruct = readAndParseFromDirectory(request.user.directories.instruct);
-    const context = readAndParseFromDirectory(request.user.directories.context);
-    const sysprompt = readAndParseFromDirectory(request.user.directories.sysprompt);
-    const reasoning = readAndParseFromDirectory(request.user.directories.reasoning);
-
-    response.send({
-        settings,
-        koboldai_settings,
-        koboldai_setting_names,
-        world_names,
-        novelai_settings,
-        novelai_setting_names,
-        openai_settings,
-        openai_setting_names,
-        textgenerationwebui_presets,
-        textgenerationwebui_preset_names,
-        themes,
-        movingUIPresets,
-        quickReplyPresets,
-        instruct,
-        context,
-        sysprompt,
-        reasoning,
+    const payload = {
         enable_extensions: ENABLE_EXTENSIONS,
         enable_extensions_auto_update: ENABLE_EXTENSIONS_AUTO_UPDATE,
         enable_accounts: ENABLE_ACCOUNTS,
@@ -292,7 +251,90 @@ router.post('/get', (request, response) => {
             maxPayloadSize: REQUEST_COMPRESSION_MAX || 0,
             timeout: REQUEST_COMPRESSION_TIMEOUT || 0,
         },
-    });
+    };
+    const preset_revisions = {};
+
+    if (want('settings')) {
+        try {
+            const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
+            const entry = settingsCache.getOrLoadJson(pathToSettings);
+            if (!entry) {
+                return response.sendStatus(500);
+            }
+            payload.settings = entry.rawText;
+            payload.settings_revision = entry.revision;
+        } catch (e) {
+            return response.sendStatus(500);
+        }
+    }
+
+    // NovelAI Settings
+    if (want('novelai_settings') || want('novelai_setting_names')) {
+        const { fileContents: novelai_settings, fileNames: novelai_setting_names, revisions }
+            = readPresetsFromDirectory(request.user.directories.novelAI_Settings, {
+                sortFunction: sortByName(request.user.directories.novelAI_Settings),
+                removeFileExtension: true,
+            });
+        if (want('novelai_settings')) payload.novelai_settings = novelai_settings;
+        if (want('novelai_setting_names')) payload.novelai_setting_names = novelai_setting_names;
+        preset_revisions.novel = revisions;
+    }
+
+    // OpenAI Settings
+    if (want('openai_settings') || want('openai_setting_names')) {
+        const { fileContents: openai_settings, fileNames: openai_setting_names, revisions }
+            = readPresetsFromDirectory(request.user.directories.openAI_Settings, {
+                sortFunction: sortByName(request.user.directories.openAI_Settings), removeFileExtension: true,
+            });
+        if (want('openai_settings')) payload.openai_settings = openai_settings;
+        if (want('openai_setting_names')) payload.openai_setting_names = openai_setting_names;
+        preset_revisions.openai = revisions;
+    }
+
+    // TextGenerationWebUI Settings
+    if (want('textgenerationwebui_presets') || want('textgenerationwebui_preset_names')) {
+        const { fileContents: textgenerationwebui_presets, fileNames: textgenerationwebui_preset_names, revisions }
+            = readPresetsFromDirectory(request.user.directories.textGen_Settings, {
+                sortFunction: sortByName(request.user.directories.textGen_Settings), removeFileExtension: true,
+            });
+        if (want('textgenerationwebui_presets')) payload.textgenerationwebui_presets = textgenerationwebui_presets;
+        if (want('textgenerationwebui_preset_names')) payload.textgenerationwebui_preset_names = textgenerationwebui_preset_names;
+        preset_revisions.textgenerationwebui = revisions;
+    }
+
+    //Kobold
+    if (want('koboldai_settings') || want('koboldai_setting_names')) {
+        const { fileContents: koboldai_settings, fileNames: koboldai_setting_names, revisions }
+            = readPresetsFromDirectory(request.user.directories.koboldAI_Settings, {
+                sortFunction: sortByName(request.user.directories.koboldAI_Settings), removeFileExtension: true,
+            });
+        if (want('koboldai_settings')) payload.koboldai_settings = koboldai_settings;
+        if (want('koboldai_setting_names')) payload.koboldai_setting_names = koboldai_setting_names;
+        preset_revisions.kobold = revisions;
+    }
+
+    if (want('world_names')) {
+        const worldFiles = fs
+            .readdirSync(request.user.directories.worlds)
+            .filter(file => path.extname(file).toLowerCase() === '.json')
+            .sort((a, b) => a.localeCompare(b));
+        payload.world_names = worldFiles.map(item => path.parse(item).name);
+    }
+
+    if (want('themes')) payload.themes = readAndParseFromDirectory(request.user.directories.themes);
+    if (want('movingUIPresets')) payload.movingUIPresets = readAndParseFromDirectory(request.user.directories.movingUI);
+    if (want('quickReplyPresets')) payload.quickReplyPresets = readAndParseFromDirectory(request.user.directories.quickreplies);
+
+    if (want('instruct')) payload.instruct = readAndParseFromDirectory(request.user.directories.instruct);
+    if (want('context')) payload.context = readAndParseFromDirectory(request.user.directories.context);
+    if (want('sysprompt')) payload.sysprompt = readAndParseFromDirectory(request.user.directories.sysprompt);
+    if (want('reasoning')) payload.reasoning = readAndParseFromDirectory(request.user.directories.reasoning);
+
+    if (Object.keys(preset_revisions).length > 0) {
+        payload.preset_revisions = preset_revisions;
+    }
+
+    response.send(payload);
 });
 
 router.post('/get-snapshots', async (request, response) => {
@@ -365,6 +407,7 @@ router.post('/restore-snapshot', getFileNameValidationFunction('name'), async (r
         const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
         fs.rmSync(pathToSettings, { force: true });
         fs.copyFileSync(snapshotPath, pathToSettings);
+        settingsCache.invalidate(pathToSettings);
 
         response.sendStatus(204);
     } catch (error) {

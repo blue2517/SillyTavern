@@ -6,6 +6,7 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { getDefaultPresetFile, getDefaultPresets } from './content-manager.js';
+import { presetStateCache } from '../cloud-delta.js';
 
 /**
  * Gets the folder and extension for the preset settings based on the API source ID.
@@ -41,7 +42,8 @@ export const router = express.Router();
 
 router.post('/save', function (request, response) {
     const name = sanitize(request.body.name);
-    if (!request.body.preset || !name) {
+    const hasDelta = request.body && typeof request.body.__delta === 'object' && request.body.__delta !== null;
+    if ((!request.body.preset && !hasDelta) || !name) {
         return response.sendStatus(400);
     }
 
@@ -53,8 +55,19 @@ router.post('/save', function (request, response) {
     }
 
     const fullpath = path.join(settings.folder, filename);
-    writeFileAtomicSync(fullpath, JSON.stringify(request.body.preset, null, 4), 'utf-8');
-    return response.send({ name });
+    const writer = (p, txt) => writeFileAtomicSync(p, txt, 'utf-8');
+
+    if (hasDelta) {
+        const { baseRevision, ops } = request.body.__delta;
+        const res = presetStateCache.applyDeltaAndSaveJson(fullpath, baseRevision, ops, writer);
+        if (!res.ok) {
+            return response.status(409).send({ error: res.reason });
+        }
+        return response.send({ name, revision: res.revision });
+    }
+
+    const res = presetStateCache.saveFullJson(fullpath, request.body.preset, writer);
+    return response.send({ name, revision: res.revision });
 });
 
 router.post('/delete', function (request, response) {
@@ -74,8 +87,10 @@ router.post('/delete', function (request, response) {
 
     if (fs.existsSync(fullpath)) {
         fs.unlinkSync(fullpath);
+        presetStateCache.invalidate(fullpath);
         return response.sendStatus(200);
     } else {
+        presetStateCache.invalidate(fullpath);
         return response.sendStatus(404);
     }
 });
@@ -84,6 +99,9 @@ router.post('/restore', function (request, response) {
     try {
         const settings = getPresetSettingsByAPI(request.body.apiId, request.user.directories);
         const name = sanitize(request.body.name);
+        if (settings.folder && name) {
+            presetStateCache.invalidate(path.join(settings.folder, name + settings.extension));
+        }
         const defaultPresets = getDefaultPresets(request.user.directories);
 
         const defaultPreset = defaultPresets.find(p => p.name === name && p.folder === settings.folder);

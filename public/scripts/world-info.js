@@ -23,6 +23,8 @@ import { renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
+import { compressRequest } from './request-compression.js';
+import { clearWorldInfoBaseline, initWorldInfoBaseline, saveWorldInfoWithDelta } from './cloud-delta.js';
 
 export const world_info_insertion_strategy = {
     evenly: 0,
@@ -2050,7 +2052,9 @@ export async function loadWorldInfo(name) {
     });
 
     if (response.ok) {
+        const wiRevision = response.headers.get('X-ST-WorldInfo-Revision');
         const data = await response.json();
+        initWorldInfoBaseline(name, data, wiRevision);
         worldInfoCache.set(name, data);
         return data;
     }
@@ -2062,7 +2066,7 @@ export async function updateWorldInfoList() {
     const result = await fetch('/api/settings/get', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify({ fields: ['world_names'] }),
     });
 
     if (result.ok) {
@@ -4072,10 +4076,11 @@ async function _save(name, data) {
     // Prevent double saving if both immediate and debounced save are called
     cancelDebounce(saveWorldDebounced);
 
-    await fetch('/api/worldinfo/edit', {
-        method: 'POST',
+    await saveWorldInfoWithDelta({
+        name: name,
+        data: data,
         headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name, data: data }),
+        compressRequest,
     });
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
 }
@@ -4249,6 +4254,7 @@ export async function deleteWorldInfo(worldInfoName) {
     if (worldInfoCache.has(worldInfoName)) {
         worldInfoCache.delete(worldInfoName);
     }
+    clearWorldInfoBaseline(worldInfoName);
 
     const existingWorldIndex = selected_world_info.findIndex((e) => e === worldInfoName);
     if (existingWorldIndex !== -1) {

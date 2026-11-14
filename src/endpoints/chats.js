@@ -9,6 +9,7 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
+import { ChatStateCache } from '../cloud-delta.js';
 import {
     getConfigValue,
     humanizedDateTime,
@@ -22,6 +23,8 @@ import {
     readFirstLine,
     isPathUnderParent,
 } from '../util.js';
+
+const chatStateCache = new ChatStateCache();
 
 const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
 const maxTotalChatBackups = Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number'));
@@ -464,7 +467,36 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
         throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
     }
     tryWriteFileSync(filePath, jsonlData);
+    const revision = chatStateCache.updateFromFullChat(filePath, chatData, jsonlData);
     getBackupFunction(handle)(backupDirectory, cardName, jsonlData);
+    return revision;
+}
+
+/**
+ * Applies and saves an incremental chat delta to a JSONL file.
+ * @param {object} delta Delta payload
+ * @param {string} filePath Target file path
+ * @param {boolean} skipIntegrityCheck Whether to skip integrity verification
+ * @param {string} handle User handle
+ * @param {string} cardName Character or group identifier for backups
+ * @param {string} backupDirectory Backup directory path
+ * @returns {Promise<{ ok: true, revision: string } | { ok: false, reason: string }>}
+ */
+export async function trySaveChatDelta(delta, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory) {
+    const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
+    const res = await chatStateCache.applyChatDelta(filePath, delta, async (nextHeader) => {
+        const chatIntegritySlug = doIntegrityCheck ? nextHeader?.chat_metadata?.integrity : undefined;
+        if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
+            throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
+        }
+    });
+    if (!res.ok) {
+        return res;
+    }
+    tryWriteFileSync(filePath, res.jsonlData);
+    const revision = chatStateCache.commitWrite(filePath, res.entry);
+    getBackupFunction(handle)(backupDirectory, cardName, res.jsonlData);
+    return { ok: true, revision };
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {
@@ -478,9 +510,17 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
             return response.sendStatus(400);
         }
 
+        if (request.body && typeof request.body.__delta === 'object' && request.body.__delta !== null) {
+            const deltaRes = await trySaveChatDelta(request.body.__delta, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
+            if (!deltaRes.ok) {
+                return response.status(409).send({ error: deltaRes.reason });
+            }
+            return response.send({ ok: true, revision: deltaRes.revision });
+        }
+
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
-            return response.send({ ok: true });
+            const revision = await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
+            return response.send({ ok: true, revision });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
         }
@@ -536,7 +576,14 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
-        return response.send(getChatData(chatFilePath));
+        const entry = chatStateCache.getOrLoadChat(chatFilePath);
+        if (entry) {
+            response.setHeader('X-ST-Chat-Revision', entry.revision);
+            return response.send([entry.headerObj, ...entry.messageObjs]);
+        }
+
+        console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
+        return response.send([]);
     } catch (error) {
         console.error(error);
         return response.send({});
@@ -568,6 +615,8 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
 
         fs.copyFileSync(pathToOriginalFile, pathToRenamedFile);
         fs.unlinkSync(pathToOriginalFile);
+        chatStateCache.invalidate(pathToOriginalFile);
+        chatStateCache.invalidate(pathToRenamedFile);
         console.info('Successfully renamed chat file.');
         return response.send({ ok: true, sanitizedFileName });
     } catch (error) {
@@ -590,6 +639,7 @@ router.post('/delete', validateAvatarUrlMiddleware, function (request, response)
         }
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            chatStateCache.invalidate(chatFilePath);
             return response.send({ ok: true });
         } else {
             console.error('The chat file was not deleted.');
@@ -802,7 +852,14 @@ router.post('/group/get', (request, response) => {
     const id = request.body.id;
     const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
 
-    return response.send(getChatData(chatFilePath));
+    const entry = chatStateCache.getOrLoadChat(chatFilePath);
+    if (entry) {
+        response.setHeader('X-ST-Chat-Revision', entry.revision);
+        return response.send([entry.headerObj, ...entry.messageObjs]);
+    }
+
+    console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
+    return response.send([]);
 });
 
 router.post('/group/info', async (request, response) => {
@@ -833,6 +890,7 @@ router.post('/group/delete', (request, response) => {
 
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            chatStateCache.invalidate(chatFilePath);
             return response.send({ ok: true });
         } else {
             console.error('The group chat file was not deleted.');
@@ -855,9 +913,17 @@ router.post('/group/save', async function (request, response) {
         const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
         const chatData = request.body.chat;
 
+        if (typeof request.body.__delta === 'object' && request.body.__delta !== null) {
+            const deltaRes = await trySaveChatDelta(request.body.__delta, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);
+            if (!deltaRes.ok) {
+                return response.status(409).send({ error: deltaRes.reason });
+            }
+            return response.send({ ok: true, revision: deltaRes.revision });
+        }
+
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);
-            return response.send({ ok: true });
+            const revision = await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);
+            return response.send({ ok: true, revision });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
         }

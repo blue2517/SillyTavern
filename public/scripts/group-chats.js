@@ -87,6 +87,7 @@ import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { compressRequest } from './request-compression.js';
+import { buildChatSavePayload, clearChatBaseline, commitChatBaseline, initChatBaseline } from './cloud-delta.js';
 
 export {
     selected_group,
@@ -200,9 +201,16 @@ async function loadGroupChat(chatId) {
     });
 
     if (response.ok) {
+        const chatRevision = response.headers.get('X-ST-Chat-Revision');
         const data = await response.json();
         if (!Array.isArray(data)) {
+            clearChatBaseline(`group:${chatId}`);
             return [];
+        }
+        if (data.length > 0 && Object.hasOwn(data[0], 'chat_metadata')) {
+            initChatBaseline(`group:${chatId}`, data[0], data.slice(1), chatRevision);
+        } else {
+            clearChatBaseline(`group:${chatId}`);
         }
         return data;
     }
@@ -634,12 +642,36 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
         user_name: 'unused',
         character_name: 'unused',
     };
-    const saveGroupChatRequest = await compressRequest({
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force }),
-    });
-    const response = await fetch('/api/chats/group/save', saveGroupChatRequest);
+    const chatKey = `group:${chatId}`;
+    const baseFields = { id: chatId, force: force };
+    const reqInfo = buildChatSavePayload(chatKey, baseFields, chatHeader, chat, force);
+
+    let response;
+    if (!reqInfo.skip) {
+        const saveGroupChatRequest = await compressRequest({
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: reqInfo.body,
+        });
+        response = await fetch('/api/chats/group/save', saveGroupChatRequest);
+
+        if (response.status === 409 && reqInfo.isDelta) {
+            console.debug('[cloud-delta] Group chat delta 409, retrying with full payload');
+            const fullGroupChatRequest = await compressRequest({
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force }),
+            });
+            response = await fetch('/api/chats/group/save', fullGroupChatRequest);
+        }
+    } else {
+        response = { ok: true, status: 200 };
+    }
+
+    if (response.ok && !reqInfo.skip) {
+        const resData = await response.json().catch(() => null);
+        commitChatBaseline(chatKey, chatHeader, chat, resData?.revision);
+    }
 
     if (!response.ok) {
         const errorData = await response.json();

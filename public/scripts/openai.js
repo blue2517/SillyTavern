@@ -81,6 +81,8 @@ import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
 import { syncNanoGptProvidersForModel, syncOpenRouterProvidersForModel, updateNanoGptProvidersWarning, updateOpenRouterProvidersWarning } from './textgen-models.js';
+import { compressRequest } from './request-compression.js';
+import { savePresetWithDelta } from './cloud-delta.js';
 
 export {
     openai_messages_count,
@@ -4494,14 +4496,12 @@ export function getChatCompletionPreset(settings = oai_settings) {
  */
 async function saveOpenAIPreset(name, settings, triggerUi = true) {
     const presetBody = getChatCompletionPreset(settings);
-    const savePresetSettings = await fetch('/api/presets/save', {
-        method: 'POST',
+    const savePresetSettings = await savePresetWithDelta({
+        apiId: 'openai',
+        name: name,
+        preset: presetBody,
         headers: getRequestHeaders(),
-        body: JSON.stringify({
-            apiId: 'openai',
-            name: name,
-            preset: presetBody,
-        }),
+        compressRequest,
     });
 
     if (savePresetSettings.ok) {
@@ -4709,14 +4709,12 @@ async function onPresetImportFileChange(e) {
 
     await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
 
-    const savePresetSettings = await fetch('/api/presets/save', {
-        method: 'POST',
+    const savePresetSettings = await savePresetWithDelta({
+        apiId: 'openai',
+        name: name,
+        preset: presetBody,
         headers: getRequestHeaders(),
-        body: JSON.stringify({
-            apiId: 'openai',
-            name: name,
-            preset: presetBody,
-        }),
+        compressRequest,
     });
 
     if (!savePresetSettings.ok) {

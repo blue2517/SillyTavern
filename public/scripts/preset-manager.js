@@ -40,6 +40,8 @@ import {
     textgenerationwebui_presets,
 } from './textgen-settings.js';
 import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFilename, parseJsonFile, waitUntilCondition } from './utils.js';
+import { compressRequest } from './request-compression.js';
+import { clearPresetBaseline, savePresetWithDelta } from './cloud-delta.js';
 
 const presetManagers = {};
 
@@ -474,10 +476,12 @@ class PresetManager {
 
         const preset = settings ?? this.getPresetSettings(name);
 
-        const response = await fetch('/api/presets/save', {
-            method: 'POST',
+        const response = await savePresetWithDelta({
+            apiId: this.apiId,
+            name,
+            preset,
             headers: getRequestHeaders(),
-            body: JSON.stringify({ preset, name, apiId: this.apiId }),
+            compressRequest,
         });
 
         if (!response.ok) {
@@ -811,6 +815,8 @@ class PresetManager {
             headers: getRequestHeaders(),
             body: JSON.stringify({ name: nameToDelete, apiId: this.apiId }),
         });
+
+        clearPresetBaseline(this.apiId, nameToDelete);
 
         return response.ok;
     }

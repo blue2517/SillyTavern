@@ -6,6 +6,7 @@ import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { tryParse } from '../util.js';
+import { worldInfoStateCache } from '../cloud-delta.js';
 
 /**
  * Reads a World Info file and returns its contents
@@ -73,8 +74,20 @@ router.post('/get', (request, response) => {
         return response.sendStatus(400);
     }
 
-    const file = readWorldInfoFile(request.user.directories, request.body.name, true);
+    const filename = sanitize(`${request.body.name}.json`);
+    const pathToWorldInfo = path.join(request.user.directories.worlds, filename);
+    try {
+        const entry = worldInfoStateCache.getOrLoadJson(pathToWorldInfo);
+        if (entry) {
+            response.setHeader('X-ST-WorldInfo-Revision', entry.revision);
+            return response.send(entry.data);
+        }
+    } catch (err) {
+        console.error(`Error reading World Info file ${filename}:`, err);
+        return response.sendStatus(500);
+    }
 
+    const file = readWorldInfoFile(request.user.directories, request.body.name, true);
     return response.send(file);
 });
 
@@ -92,6 +105,7 @@ router.post('/delete', (request, response) => {
     }
 
     fs.unlinkSync(pathToWorldInfo);
+    worldInfoStateCache.invalidate(pathToWorldInfo);
 
     return response.sendStatus(200);
 });
@@ -128,6 +142,7 @@ router.post('/import', (request, response) => {
     }
 
     writeFileAtomicSync(pathToNewFile, fileContents);
+    worldInfoStateCache.invalidate(pathToNewFile);
     return response.send({ name: worldName });
 });
 
@@ -140,6 +155,23 @@ router.post('/edit', (request, response) => {
         return response.status(400).send('World file must have a name');
     }
 
+    const filename = sanitize(`${request.body.name}.json`);
+    const pathToFile = path.join(request.user.directories.worlds, filename);
+    const writer = (p, txt) => writeFileAtomicSync(p, txt);
+
+    if (typeof request.body.__delta === 'object' && request.body.__delta !== null) {
+        const { baseRevision, ops } = request.body.__delta;
+        const res = worldInfoStateCache.applyDeltaAndSaveJson(pathToFile, baseRevision, ops, writer, (updatedData) => {
+            if (!updatedData || !('entries' in updatedData)) {
+                throw new Error('World info must contain an entries list');
+            }
+        });
+        if (!res.ok) {
+            return response.status(409).send({ error: res.reason });
+        }
+        return response.send({ ok: true, revision: res.revision });
+    }
+
     try {
         if (!('entries' in request.body.data)) {
             throw new Error('World info must contain an entries list');
@@ -148,10 +180,6 @@ router.post('/edit', (request, response) => {
         return response.status(400).send('Is not a valid world info file');
     }
 
-    const filename = sanitize(`${request.body.name}.json`);
-    const pathToFile = path.join(request.user.directories.worlds, filename);
-
-    writeFileAtomicSync(pathToFile, JSON.stringify(request.body.data, null, 4));
-
-    return response.send({ ok: true });
+    const res = worldInfoStateCache.saveFullJson(pathToFile, request.body.data, writer);
+    return response.send({ ok: true, revision: res.revision });
 });

@@ -286,6 +286,17 @@ import { MacroEngine } from './scripts/macros/engine/MacroEngine.js';
 import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
+import {
+    buildChatSavePayload,
+    buildSettingsSaveBody,
+    clearChatBaseline,
+    commitChatBaseline,
+    commitSettingsBaseline,
+    initChatBaseline,
+    initPresetBaseline,
+    initSettingsBaseline,
+    installSettingsGetInterceptor,
+} from './scripts/cloud-delta.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 
 // API OBJECT FOR EXTERNAL WIRING
@@ -416,6 +427,9 @@ export let swipeState = SWIPE_STATE.NONE;
 let chatSaveTimeout;
 let importFlashTimeout;
 export let isChatSaving = false;
+let isSettingsSaving = false;
+let pendingSettingsSave = false;
+let latestSettingsGetData = null;
 let firstRun = false;
 export let settingsReady = false;
 let currentVersion = '0.0.0';
@@ -7373,21 +7387,44 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
     };
 
     try {
+        const fileAvatar = characters[this_chid].avatar;
+        const chatKey = `char:${fileAvatar}:${fileName}`;
+        const baseFields = {
+            ch_name: characters[this_chid].name,
+            file_name: fileName,
+            avatar_url: fileAvatar,
+            force: force,
+        };
+        const reqInfo = buildChatSavePayload(chatKey, baseFields, chatHeader, trimmedChat, force);
+        if (reqInfo.skip) {
+            return;
+        }
+
         const saveChatRequest = await compressRequest({
             method: 'POST',
             cache: 'no-cache',
             headers: getRequestHeaders(),
-            body: JSON.stringify({
-                ch_name: characters[this_chid].name,
-                file_name: fileName,
-                chat: [chatHeader, ...trimmedChat],
-                avatar_url: characters[this_chid].avatar,
-                force: force,
-            }),
+            body: reqInfo.body,
         });
-        const result = await fetch('/api/chats/save', saveChatRequest);
+        let result = await fetch('/api/chats/save', saveChatRequest);
+
+        if (result.status === 409 && reqInfo.isDelta) {
+            console.debug('[cloud-delta] Chat delta 409, retrying with full payload');
+            const fullChatRequest = await compressRequest({
+                method: 'POST',
+                cache: 'no-cache',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({
+                    ...baseFields,
+                    chat: [chatHeader, ...trimmedChat],
+                }),
+            });
+            result = await fetch('/api/chats/save', fullChatRequest);
+        }
 
         if (result.ok) {
+            const resData = await result.json().catch(() => null);
+            commitChatBaseline(chatKey, chatHeader, trimmedChat, resData?.revision);
             return;
         }
 
@@ -7591,15 +7628,20 @@ export async function getChat() {
             throw new Error('Chat could not be loaded');
         }
 
+        const chatRevision = response.headers.get('X-ST-Chat-Revision');
         const data = await response.json();
+        const chatKey = `char:${characters[this_chid].avatar}:${characters[this_chid].chat}`;
         if (Array.isArray(data) && data.length > 0) {
             /** @type {ChatHeader} */
-            const chatHeader = data.shift();
+            const chatHeader = data[0];
+            initChatBaseline(chatKey, chatHeader, data.slice(1), chatRevision);
+            data.shift();
             chat_metadata = chatHeader?.chat_metadata ?? {};
             chat.splice(0, chat.length, ...data);
             chat.forEach(ensureMessageMediaIsArray);
         } else {
             // An empty/corrupted chat file
+            clearChatBaseline(chatKey);
             chat.splice(0, chat.length);
             chat_metadata = {};
         }
@@ -7855,7 +7897,7 @@ export async function getSettings(initLoaderHandle = null) {
     const response = await fetch('/api/settings/get', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify({ full: true }),
         cache: 'no-cache',
     });
 
@@ -7868,6 +7910,14 @@ export async function getSettings(initLoaderHandle = null) {
     const data = await response.json();
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);
+        initSettingsBaseline(settings, data.settings_revision);
+        latestSettingsGetData = {
+            ...data,
+            ...(Array.isArray(data.openai_settings) ? { openai_settings: [...data.openai_settings] } : {}),
+            ...(Array.isArray(data.novelai_settings) ? { novelai_settings: [...data.novelai_settings] } : {}),
+            ...(Array.isArray(data.koboldai_settings) ? { koboldai_settings: [...data.koboldai_settings] } : {}),
+            ...(Array.isArray(data.textgenerationwebui_presets) ? { textgenerationwebui_presets: [...data.textgenerationwebui_presets] } : {}),
+        };
         if (settings.username !== undefined && settings.username !== '') {
             name1 = settings.username;
             $('#your_name').text(name1);
@@ -7900,6 +7950,14 @@ export async function getSettings(initLoaderHandle = null) {
 
         // OpenAI
         loadOpenAISettings(data, settings.oai_settings ?? settings);
+        if (data.preset_revisions?.openai && Array.isArray(data.openai_setting_names) && Array.isArray(data.openai_settings)) {
+            data.openai_setting_names.forEach((presetName, idx) => {
+                const rev = data.preset_revisions.openai[presetName];
+                if (rev && data.openai_settings[idx]) {
+                    initPresetBaseline('openai', presetName, data.openai_settings[idx], rev);
+                }
+            });
+        }
 
         // Horde
         loadHordeSettings(settings);
@@ -7985,6 +8043,7 @@ export async function getSettings(initLoaderHandle = null) {
     }
     await validateDisabledSamplers();
     settingsReady = true;
+    installSettingsGetInterceptor(() => latestSettingsGetData ? { ...latestSettingsGetData, settings: JSON.stringify(settings) } : null);
     await eventSource.emit(event_types.SETTINGS_LOADED);
 }
 
@@ -8006,6 +8065,14 @@ export async function saveSettings(loopCounter = 0) {
         console.error('Response length is currently being overridden, but the save loop has reached the maximum number of retries');
         TempResponseLength.restore(null);
     }
+
+    if (isSettingsSaving) {
+        pendingSettingsSave = true;
+        return;
+    }
+
+    isSettingsSaving = true;
+    let savedSuccessfully = false;
 
     const payload = {
         firstRun: firstRun,
@@ -8035,23 +8102,55 @@ export async function saveSettings(loopCounter = 0) {
     };
 
     try {
+        const deltaInfo = buildSettingsSaveBody(payload);
+        if (deltaInfo.skip) {
+            settings = payload;
+            savedSuccessfully = true;
+            await eventSource.emit(event_types.SETTINGS_UPDATED);
+            return;
+        }
+
         const saveSettingsRequest = await compressRequest({
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify(payload),
+            body: deltaInfo.body,
             cache: 'no-cache',
         });
-        const result = await fetch('/api/settings/save', saveSettingsRequest);
+        let result = await fetch('/api/settings/save', saveSettingsRequest);
+
+        if (result.status === 409 && deltaInfo.isDelta) {
+            console.debug('[cloud-delta] Settings delta 409, retrying with full payload');
+            const fullSettingsRequest = await compressRequest({
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify(payload),
+                cache: 'no-cache',
+            });
+            result = await fetch('/api/settings/save', fullSettingsRequest);
+        }
 
         if (!result.ok) {
             throw new Error(`Failed to save settings: ${result.statusText}`);
         }
 
+        const resData = await result.json().catch(() => null);
+        commitSettingsBaseline(payload, resData?.revision);
         settings = payload;
+        savedSuccessfully = true;
         await eventSource.emit(event_types.SETTINGS_UPDATED);
     } catch (error) {
         console.error('Error saving settings:', error);
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Settings could not be saved`);
+    } finally {
+        isSettingsSaving = false;
+        if (pendingSettingsSave) {
+            pendingSettingsSave = false;
+            if (savedSuccessfully) {
+                await saveSettings();
+            } else {
+                saveSettingsDebounced();
+            }
+        }
     }
 }
 
