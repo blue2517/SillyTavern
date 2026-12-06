@@ -2154,6 +2154,66 @@ router.post('/bias', async function (request, response) {
     }
 });
 
+/**
+ * Returns a non-mutating copy of a chat completion request payload with JSON-string
+ * `tool_calls[].function.arguments` parsed into objects for multi-line log readability.
+ * @param {any} payload Request payload
+ * @returns {any} Formatted payload copy for logging
+ */
+function formatChatCompletionPayloadForLog(payload) {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.messages)) {
+        return payload;
+    }
+
+    let messagesChanged = false;
+    const formattedMessages = payload.messages.map((msg) => {
+        if (!msg || typeof msg !== 'object' || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+            return msg;
+        }
+
+        let toolCallsChanged = false;
+        const formattedToolCalls = msg.tool_calls.map((tc) => {
+            const args = tc?.function?.arguments;
+            if (typeof args !== 'string') {
+                return tc;
+            }
+            try {
+                const parsed = JSON.parse(args);
+                if (parsed && typeof parsed === 'object') {
+                    toolCallsChanged = true;
+                    return {
+                        ...tc,
+                        function: {
+                            ...tc.function,
+                            arguments: parsed,
+                        },
+                    };
+                }
+            } catch {
+                // Keep raw string when arguments is not valid JSON
+            }
+            return tc;
+        });
+
+        if (!toolCallsChanged) {
+            return msg;
+        }
+        messagesChanged = true;
+        return {
+            ...msg,
+            tool_calls: formattedToolCalls,
+        };
+    });
+
+    if (!messagesChanged) {
+        return payload;
+    }
+    return {
+        ...payload,
+        messages: formattedMessages,
+    };
+}
+
 router.post('/generate', async function (request, response) {
     try {
         if (!request.body) return response.status(400).send({ error: true });
@@ -2589,7 +2649,7 @@ router.post('/generate', async function (request, response) {
             signal: controller.signal,
         };
 
-        console.debug('Chat Completion request:', requestBody);
+        console.debug('Chat Completion request:', formatChatCompletionPayloadForLog(requestBody));
 
         const fetchResponse = await fetch(endpointUrl, config);
 

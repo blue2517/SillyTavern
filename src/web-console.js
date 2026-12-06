@@ -17,7 +17,8 @@ const MAX_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MB
 /** @type {LogEntry[]} */
 const logBuffer = [];
 let totalBufferedBytes = 0;
-let nextEntryId = 1;
+const SERVER_BOOT_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+let nextEntryId = Date.now() * 1000;
 let captureInstalled = false;
 
 /** @type {Set<import('express').Response>} */
@@ -311,6 +312,7 @@ body:not(.show-ts) .ts {
     const jumpBottom = document.getElementById('jumpBottom');
 
     let lastSeenId = 0;
+    let serverBootId = null;
     let autoScroll = true;
     let wrapLines = true;
     let showTimestamps = false;
@@ -616,6 +618,17 @@ body:not(.show-ts) .ts {
             connText.textContent = '已连接';
         });
 
+        es.addEventListener('boot', (ev) => {
+            const info = JSON.parse(ev.data);
+            if (serverBootId !== null && info.bootId && info.bootId !== serverBootId) {
+                lastSeenId = 0;
+                ingestText(Date.now(), 'stdout', '\n\x1b[33m--- [服务端已重启，已重新接入新日志流] ---\x1b[0m\n');
+            }
+            if (info.bootId) {
+                serverBootId = info.bootId;
+            }
+        });
+
         es.addEventListener('init', (ev) => {
             const entries = JSON.parse(ev.data);
             for (const entry of entries) {
@@ -674,6 +687,7 @@ router.get('/stream', (req, res) => {
         .filter((e) => e.id > since)
         .map((e) => ({ id: e.id, ts: e.ts, stream: e.stream, text: e.text }));
 
+    res.write(`event: boot\ndata: ${JSON.stringify({ bootId: SERVER_BOOT_ID })}\n\n`);
     res.write(`event: init\ndata: ${JSON.stringify(initialEntries)}\n\n`);
     res.flush?.();
 

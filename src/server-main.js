@@ -87,7 +87,7 @@ if (process.versions && process.versions.node && process.versions.node.match(/20
 // Unrestrict console logs display limit
 util.inspect.defaultOptions.maxArrayLength = null;
 util.inspect.defaultOptions.maxStringLength = null;
-util.inspect.defaultOptions.depth = 4;
+util.inspect.defaultOptions.depth = 10;
 util.inspect.defaultOptions.colors = true;
 
 installWebConsoleCapture();
